@@ -69,6 +69,8 @@ function ViewerApp:init()
     self.dimen = Screen:getSize()
     self.remote = self.session:get_remote()
     self.canvas = nil
+    -- the remote desktop follows the reader's screen shape (ExtendedDesktopSize servers)
+    self.session:request_desktop_size(self.dimen.w, self.dimen.h)
     self.vk_visible = false
     -- the user's wish, independent of what is on top of us; saved as `keyboard_shown`
     self.vk_wanted = self.settings.keyboard_shown == true
@@ -429,7 +431,13 @@ end
 KOReader's generic screen-size change notification (also broadcast by the device backends).
 ]]
 function ViewerApp:onScreenResize(dimen)
+    local p = self.session:get_profile()
+    if p and p.name == "Kobo Articles" and self.session:is_connected() then
+        self:_reading_release("resize")
+        self:_reading_repaint()
+    end
     if dimen then self.dimen = dimen end
+    if self.dimen then self.session:request_desktop_size(self.dimen.w, self.dimen.h) end
     -- the contrast dialog is laid out for the old size: it goes (the toolbar brings it back)
     self:close_contrast_dialog()
     -- the panel's height goes into the canvas: lay it out for the new size first
@@ -469,6 +477,11 @@ end
 -- ---------------------------------------------------------------- paint
 
 function ViewerApp:paintTo(bb, x, y)
+    if self._clear_color then
+        local size = self:getSize()
+        bb:paintRect(x, y, size.w, size.h, self._clear_color)
+        return
+    end
     local timing = Util.timing_enabled()
     local t0 = timing and time.now()
     local c0 = timing and os.clock()
@@ -605,10 +618,109 @@ function ViewerApp:on_framebuffer_dirty_canvas(rects)
         UIManager:setDirty(self, "flashui")
         return
     end
+    local profile = self.session:get_profile()
+    local reading = profile and profile.name == "Kobo Articles"
     for _i, d in ipairs(rects) do
         UIManager:setDirty(self, "ui", Geom:new{ x = self.canvas.x + d.x, y = self.canvas.y + d.y,
             w = d.w, h = d.h })
+        if not reading then self._deghost_px = (self._deghost_px or 0) + d.w * d.h end
     end
+    if not reading then self:_schedule_deghost() end
+end
+
+-- Count input, not RFB damage. A looping animation must neither cause a
+-- flash nor keep moving the deadline. A page key counts as four wheel ticks.
+local scroll_limits = {
+    frequent = { ticks = 2, gap = 3 },
+    balanced = { ticks = 4, gap = 6 },
+    light = { ticks = 8, gap = 12 },
+}
+
+function ViewerApp:_cancel_scroll_flash()
+    if self._scroll_flash then UIManager:unschedule(self._scroll_flash) end
+    self._scroll_flash, self._scroll_ticks = nil, 0
+end
+
+-- Paint each solid colour through KOReader's own queue. Fence the panel
+-- between paints so animation updates cannot merge the three passes.
+function ViewerApp:_clear_ink(manual)
+    self:_cancel_scroll_flash()
+    local s = self.session
+    local p = s:get_profile()
+    if not p or p.name ~= "Kobo Articles" or not s.attached or s.app ~= self
+        or not s:is_connected() or not self.canvas or not self.remote or self:_modal_above() then return end
+    self._scroll_last = time.now()
+    if (manual or self.settings.ink_cycle ~= false) and UIManager.waitForVSync
+        and UIManager.forceRePaint and not UIManager.currently_scrolling then
+        local ok, err = pcall(function()
+            UIManager:waitForVSync()
+            for _, color in ipairs({BB.COLOR_BLACK, BB.COLOR_WHITE}) do
+                self._clear_color = color
+                UIManager:setDirty(self, "ui")
+                UIManager:forceRePaint()
+                UIManager:waitForVSync()
+            end
+        end)
+        self._clear_color = nil
+        -- Always queue a clean article, even if an intermediate paint failed.
+        UIManager:setDirty(self, "full")
+        if ok then
+            ok, err = pcall(function()
+                UIManager:forceRePaint()
+                UIManager:waitForVSync()
+            end)
+        end
+        if not ok then
+            UIManager:setDirty(self, "full")
+            logger.warn("vncoxide: ink cycle fallback", err)
+        end
+    else
+        UIManager:setDirty(self, "full")
+    end
+end
+
+function ViewerApp:_note_scroll(ticks)
+    local s = self.session
+    local p = s:get_profile()
+    if not p or p.name ~= "Kobo Articles" or not s.attached or not s:is_connected() then return end
+    local limit = scroll_limits[self.settings.scroll_refresh or "balanced"]
+    if not limit then return end
+    self._scroll_ticks = (self._scroll_ticks or 0) + ticks
+    if self._scroll_ticks < limit.ticks then return end
+    if self._scroll_flash then UIManager:unschedule(self._scroll_flash) end
+    local function flash()
+        if self._scroll_flash ~= flash then return end
+        self._scroll_flash = nil
+        self:_clear_ink(false)
+    end
+    local delay = 1
+    if self._scroll_last then
+        delay = math.max(delay, limit.gap - time.to_s(time.now() - self._scroll_last))
+    end
+    self._scroll_flash = flash
+    UIManager:scheduleIn(delay, flash)
+end
+
+-- Seconds of quiet after screen changes before the de-ghosting flash, and the share of the
+-- canvas that must have changed since the last one.
+ViewerApp.DEGHOST_DELAY = 1.0
+ViewerApp.DEGHOST_SHARE = 0.4
+
+--- Partial e-ink updates leave ghosts: once the picture settles after enough change (a scroll,
+--- a page load), one full flashing refresh clears them.
+function ViewerApp:_schedule_deghost()
+    if not self._deghost_fn then
+        self._deghost_fn = function()
+            if not (self.canvas and self.remote) or self:_modal_above() then return end
+            local area = self.canvas.w * self.canvas.h
+            if (self._deghost_px or 0) >= area * ViewerApp.DEGHOST_SHARE then
+                self._deghost_px = 0
+                UIManager:setDirty(self, "full")
+            end
+        end
+    end
+    UIManager:unschedule(self._deghost_fn)
+    UIManager:scheduleIn(ViewerApp.DEGHOST_DELAY, self._deghost_fn)
 end
 
 function ViewerApp:on_remote_resized()
@@ -624,7 +736,67 @@ function ViewerApp:on_bell()
     self:show_toast(_("Bell"), 1)
 end
 
+-- One delayed local redraw after attach, including resize, reconnect and
+-- returning from a book. Never send page keys or scroll the remote browser.
+function ViewerApp:_reading_repaint()
+    self:_cancel_scroll_flash()
+    if self._reading_task then UIManager:unschedule(self._reading_task) end
+    local tries, requested = 0, false
+    local function repaint()
+        if self._reading_task ~= repaint then return end
+        local s = self.session
+        if not s.attached or s.app ~= self or not s:is_connected() then
+            self._reading_task = nil
+            return
+        end
+        tries = tries + 1
+        local covered = self:_modal_above()
+        local link = s.workers
+        local waiting = link and not link.canvas_geom
+        if not covered and not requested then
+            -- A geometry notification may describe an empty buffer. Fetch a
+            -- second snapshot after the viewer is actually on screen.
+            requested = true
+            self._needs_flash = true
+            s:request_full_update()
+            logger.info("vncoxide: reading snapshot requested")
+            if waiting then UIManager:setDirty(self, "ui") end
+            UIManager:scheduleIn(0.85, repaint)
+            return
+        end
+        if not covered and not waiting then
+            self._reading_task = nil
+            self._deghost_px = 0
+            if self._deghost_fn then UIManager:unschedule(self._deghost_fn) end
+            UIManager:setDirty(self, "full", Geom:new{ x = 0, y = 0,
+                w = self.dimen.w, h = self.dimen.h })
+            logger.info("vncoxide: reading viewport repainted", self.dimen.w, self.dimen.h)
+            return
+        end
+        if tries < 4 then UIManager:scheduleIn(0.75, repaint)
+        else self._reading_task = nil; self._needs_flash = true end
+    end
+    self._reading_task = repaint
+    UIManager:scheduleIn(0.9, repaint)
+end
+
+function ViewerApp:_reading_release(reason)
+    self:_cancel_scroll_flash()
+    self:_end_pointer_action(reason)
+    Keyboard.stop_repeat(self.vk, reason)
+    for code, mods in pairs(self._keys_down or {}) do
+        self.session:send_key(code, false)
+        if type(mods) == "table" then
+            for i = #mods, 1, -1 do self.session:send_key(mods[i], false) end
+        end
+    end
+    self._keys_down, self._combo_keys, self._combo_text = nil, nil, nil
+    self._pointer_x, self._pointer_y = nil, nil
+end
+
 function ViewerApp:onCloseWidget()
+    self:_cancel_scroll_flash()
+    if self._reading_task then UIManager:unschedule(self._reading_task); self._reading_task = nil end
     -- never leave our own menu orphaned on the window stack
     self:close_menu()
     self:_apply_keep_screen_on(true)
@@ -657,6 +829,7 @@ function ViewerApp:onCloseWidget()
     UIManager:unschedule(self._watch_keyboard_tick)
     self._keyboard_watch_pending = false
     UIManager:unschedule(self._view_settle_task)
+    if self._deghost_fn then UIManager:unschedule(self._deghost_fn) end
     self._view_moving = false
     -- Take the keyboard down first: closing it queues a refresh of just its own area
     -- (VirtualKeyboard:onCloseWidget), and that regional request would otherwise be the last word
@@ -742,6 +915,7 @@ end
 function ViewerApp:send_key(keysym, down, is_repeat)
     self:_end_stale_pointer_action()
     self.session:send_key(keysym, down, is_repeat)
+    if down and (keysym == 0xFF55 or keysym == 0xFF56) then self:_note_scroll(4) end
 end
 
 --- Whether a one-finger action of ours is under way: a drag, a long press (also one still
@@ -2042,10 +2216,36 @@ function ViewerApp:onShow()
     end
 end
 
---- Back from sleep with the reconnect box up: retry at once instead of waiting out the backoff.
+-- The Kobo drops Wi-Fi on suspend. A cached picture and an apparently
+-- connected socket do not imply the old transport survived.
+function ViewerApp:onSuspend()
+    local profile = self.session:get_profile()
+    if profile and profile.name == "Kobo Articles" and self.session:is_connected()
+        and not self.reconnect:is_running() then
+        self:_reading_release("suspend")
+        if self._reading_task then UIManager:unschedule(self._reading_task); self._reading_task = nil end
+        self.session:set_keep_wifi(true)
+        self.session:hangup()
+        self._articles_resume = true
+        logger.info("vncoxide: suspended reading connection")
+    end
+end
+
 function ViewerApp:onResume()
     local state = self.session:get_state()
-    if self.reconnect:is_running() and (state == "error" or state == "disconnected") then
+    local pending = self._articles_resume
+    self._articles_resume = nil
+    local profile = self.session:get_profile()
+    if not self.reconnect:is_running() and (pending or
+        (profile and profile.name == "Kobo Articles" and state == "connected")) then
+        if state == "connected" then
+            self.session:set_keep_wifi(true)
+            self.session:hangup()
+        end
+        logger.info("vncoxide: renewing reading connection after wake")
+        -- Allow KOReader to finish restoring input and network state first.
+        self.reconnect:start{ auto = true, message = "reconnecting" }
+    elseif self.reconnect:is_running() and (state == "error" or state == "disconnected") then
         self.reconnect:retry_now()
     end
     -- (nil: everyone else still hears of the resume)
@@ -2099,6 +2299,7 @@ function ViewerApp:scroll_wheel(direction, notches, horizontal, x, y)
     x, y = math.max(0, math.min(x, w - 1)), math.max(0, math.min(y, h - 1))
     local mask = WHEEL_MASK[horizontal and true or false][direction > 0 and 1 or -1]
     self.session:note_input("wheel")
+    self:_note_scroll(notches or ViewerApp.WHEEL_NOTCHES)
     for _ = 1, notches or ViewerApp.WHEEL_NOTCHES do
         self:send_pointer(x, y, mask, "wheel")
         self:send_pointer(x, y, 0, "wheel")
@@ -2254,6 +2455,8 @@ end
 
 --- Asks the server for the whole picture again and repaints the viewer in full.
 function ViewerApp:refresh_remote()
+    local p = self.session:get_profile()
+    if p and p.name == "Kobo Articles" then self:_reading_repaint() end
     self.session:request_full_update()
     UIManager:setDirty(self, "full")
 end
@@ -2810,6 +3013,7 @@ action over to the new connection), our other popups go, and the reconnect box t
 attempt of the running loop lands here too, and changes nothing.
 ]]
 function ViewerApp:on_session_error(_err)
+    self:_cancel_scroll_flash()
     if self.reconnect:is_running() then return end
     self:_end_pointer_action("session error")
     Keyboard.stop_repeat(self.vk, "session error")

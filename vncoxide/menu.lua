@@ -199,6 +199,40 @@ function MenuBuilder.open(app)
         callback = action(function() app:refresh_remote() end),
     }
 
+    if profile and profile.name == "Kobo Articles" then
+        item_table[#item_table + 1] = {
+            text = _("Clear ghosting now"),
+            callback = action(function() app:_clear_ink(true) end),
+        }
+        local choices = {}
+        local labels = { frequent = _("Frequent"), balanced = _("Balanced"),
+            light = _("Light"), manual = _("Manual") }
+        for _, mode in ipairs({"frequent", "balanced", "light", "manual"}) do
+            local value = mode
+            choices[#choices + 1] = stays_open({
+                text = labels[value],
+                callback = function()
+                    app:_cancel_scroll_flash()
+                    settings.scroll_refresh = value
+                    plugin.settings:flush()
+                end,
+            }, function(item) item.mandatory = settings.scroll_refresh == value and "✓" or nil end)
+        end
+        choices[#choices + 1] = stays_open({
+            text = _("Black and white cycle"),
+            help_text = _("Paint black, then white, then the article. Turn off for a single full refresh."),
+            callback = function()
+                settings.ink_cycle = not settings.ink_cycle
+                plugin.settings:flush()
+            end,
+        }, function(item) item.mandatory = settings.ink_cycle and _("On") or _("Off") end)
+        item_table[#item_table + 1] = stays_open({
+            text = _("Scroll refresh"),
+            help_text = _("Clear ghosting after scrolling pauses. Minimum intervals are 3, 6 or 12 seconds. Manual uses Refresh in this menu."),
+            sub_item_table = choices,
+        }, function(item) item.mandatory = labels[settings.scroll_refresh or "balanced"] end)
+    end
+
     -- ---- page buttons: read on every key press, so this applies at once
     local function set_page_buttons(value)
         return function()

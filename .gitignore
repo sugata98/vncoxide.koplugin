@@ -6,3 +6,9 @@ tmp/
 vnc.passwd
 docs/superpowers/
 dist/
+
+# Local Kobo Articles pairing files
+*.key
+tools/kobo/gateway
+tools/kobo/articles/
+tools/kobo/.env

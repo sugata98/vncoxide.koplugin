@@ -281,10 +281,16 @@ function Session:connect(callback)
     local keeps_duty = (self.keep_wifi or self._keep_duty_once) and self.wifi_was_on == false
     self._keep_duty_once = nil
     if not keeps_duty then self.wifi_was_on = wifi_on end
-    if wifi_on and self:_link_up() then
+    self._reading_retried = false
+    local check_lease = self.profile and self.profile.name == "Kobo Articles" and net.hasLeaseForCurrentNetwork
+    if wifi_on and self:_link_up() and (not check_lease or net:hasLeaseForCurrentNetwork()) then
         self:_do_connect(attempt)
         return
     end
+    self:_reading_wait_wifi(net,attempt,keeps_duty)
+end
+
+function Session:_reading_wait_wifi(net,attempt,keeps_duty)
     -- Off, or on without a route (on PocketBook "on" is only QueryNetwork's NET_CONNECTED): dialling
     -- could only fail, so the link is brought up first, as NetworkMgr does for its own users.
     local status = net:turnOnWifiAndWaitForConnection(function()
@@ -305,6 +311,38 @@ function Session:connect(callback)
     end
 end
 
+-- Only on a pre-handshake timeout. A stale wireless association can
+-- survive USB mode with the old address still assigned. Recover once,
+-- without changing the stored Wi-Fi preference or the saved VNC address.
+local reading_wifi_after = 0
+function Session:_reading_recover()
+    if not self.profile or self.profile.name ~= "Kobo Articles"
+        or not self.plugin or self._reading_retried or self._phase ~= "dial"
+        or self.state ~= "connecting" or Session._now() < reading_wifi_after then return false end
+    for _, other in pairs(self.plugin.sessions or {}) do
+        if other ~= self and (other.state == "connected" or other.state == "connecting"
+            or other.keep_wifi) then return false end
+    end
+    local net = self:_net()
+    if not net.disableWifi or net.pending_connection then return false end
+    reading_wifi_after = Session._now() + 60
+    self._reading_retried = true
+    self:_teardown_connection()
+    self._attempt = self._attempt + 1
+    local attempt = self._attempt
+    logger.info("vncoxide: TCP timed out, renewing Kobo Wi-Fi once")
+    local ok, err = pcall(function()
+        if net:isWifiOn() then net:disableWifi(nil, false) end
+        if self.state == "connecting" and self._attempt == attempt then
+            self:_reading_wait_wifi(net,attempt,true)
+        end
+    end)
+    if not ok and self.state == "connecting" and self._attempt == attempt then
+        self:_fail("Wi-Fi recovery failed: " .. tostring(err))
+    end
+    return true
+end
+
 --- The remote plane's options: shared memory when the workers will write it.
 function Session:_plane_opts()
     return self.worker_processes and { shared = true } or nil
@@ -320,6 +358,11 @@ function Session:_link_up()
 end
 
 function Session:_finish_connect(ok, err)
+    -- A verified connection ends the previous incident. Do not block a
+    -- later independent reconnect for the full failed-attempt cooldown.
+    if ok and self.profile and self.profile.name == "Kobo Articles" then
+        reading_wifi_after = math.min(reading_wifi_after, Session._now() + 8)
+    end
     local cb = self._connect_cb
     self._connect_cb = nil
     if ok and self.worker_processes and not self.workers then
@@ -361,8 +404,8 @@ end
 
 --- Asks the kernel to probe an idle connection (see `KEEPALIVE`). Options this LuaSocket or kernel
 --- lacks are skipped: plain keepalive still helps, only later.
-local function set_keepalive(sock)
-    local k = Session.KEEPALIVE
+local function set_keepalive(sock, reading)
+    local k = reading and {idle=10, interval=4, count=3} or Session.KEEPALIVE
     for _, o in ipairs{ { "keepalive", true }, { "tcp-keepidle", k.idle },
                         { "tcp-keepintvl", k.interval }, { "tcp-keepcnt", k.count } } do
         local ok, res, err = pcall(sock.setoption, sock, o[1], o[2])
@@ -372,14 +415,51 @@ end
 
 --- Starts dialling for attempt `attempt`, unless that attempt is no longer the one in progress (it
 --- failed, was disconnected, or a newer one started since Wi-Fi was asked for) or already dialled.
-function Session:_do_connect(attempt)
+function Session:_stop_lookup()
+    if self._lookup_tick then UIManager:unschedule(self._lookup_tick) end
+    if self._lookup then self._lookup.close() end
+    self._lookup,self._lookup_tick=nil,nil
+end
+
+function Session:_lookup_mac(attempt,host)
+    local ok,handle=pcall(function() return require("vncoxide/discover").new(host) end)
+    if not ok then return self:_fail("Kobo Articles discovery setup: "..tostring(handle)) end
+    self._phase="lookup"
+    self._lookup=handle
+    local function tick()
+        if self._lookup~=handle or self._attempt~=attempt or self.state~="connecting" then return end
+        local success,ip=pcall(handle.poll)
+        if success and ip==nil then
+            UIManager:scheduleIn(0.1,tick)
+            return
+        end
+        self:_stop_lookup()
+        if not success then return self:_fail("Kobo Articles lookup: "..tostring(ip)) end
+        if not ip then
+            self._phase="dial"
+            if self:_reading_recover() then return end
+            return self:_fail("Paired Mac not found. Check home Wi-Fi and open Kobo Reader on the Mac.")
+        end
+        self:_do_connect(attempt,ip)
+    end
+    self._lookup_tick=tick
+    tick()
+end
+
+function Session:_do_connect(attempt,resolved)
     if attempt ~= self._attempt or self.state ~= "connecting" or self.sock then
         logger.dbg("vncoxide: ignoring the Wi-Fi callback of an attempt that is over or dialled")
         return
     end
     UIManager:unschedule(self._wifi_task)
     local p = self.profile
-    logger.dbg("vncoxide: connecting to", p.host, p.port)
+    if self._lookup then return end
+    if not resolved and p.name == "Kobo Articles" and p.port == 5901
+        and p.host:lower():match("^[%w%-]+%.local$") then
+        return self:_lookup_mac(attempt,p.host)
+    end
+    self._dial_host=resolved or p.host
+    logger.dbg("vncoxide: connecting to", self._dial_host, p.port)
     local socket = require("socket")
     local sock = socket.tcp()
     if not sock then
@@ -387,14 +467,14 @@ function Session:_do_connect(attempt)
     end
     sock:settimeout(0)
     -- (with a zero timeout this only starts the connect: "timeout" means it is on its way)
-    local ok, err = sock:connect(p.host, p.port)
+    local ok, err = sock:connect(self._dial_host or p.host, p.port)
     if not ok and err ~= "timeout" then
         sock:close()
         self:_fail(string.format("could not connect to %s:%d (%s)", p.host, p.port, tostring(err)))
         return
     end
     sock:setoption("tcp-nodelay", true)
-    set_keepalive(sock)
+    set_keepalive(sock, p.name == "Kobo Articles")
     local fd = sock:getfd()
     if type(fd) ~= "number" or fd < 0 then
         sock:close()
@@ -408,6 +488,7 @@ function Session:_do_connect(attempt)
     -- on the next connection only, since a live SetPixelFormat would race updates already in flight
     -- in the old format.
     local self_ref = self
+    self._sent_size = nil -- new connection can retry a previously refused geometry
     self.proto = Protocol.new{
         io = {
             write = function(s) self_ref.tx[#self_ref.tx + 1] = s end,
@@ -440,6 +521,7 @@ function Session:_do_connect(attempt)
             end,
             on_update_start = function()
                 self_ref.in_update = true
+                self_ref._reading_pixels = false
                 if Util.timing_enabled() or self_ref.on_update then
                     -- c_from: CPU clock at the start, for when it began inside a step already
                     -- running (reads served from the buffer do not yield between updates)
@@ -449,9 +531,18 @@ function Session:_do_connect(attempt)
             end,
             on_update_done = function()
                 self_ref.in_update = false
+                -- The first frame may span many pump ticks. An empty update
+                -- or ExtendedDesktopSize announcement must not consume it.
+                if self_ref._reading_full and self_ref._reading_pixels and self_ref.remote then
+                    self_ref._reading_full = nil
+                    local w, h = self_ref.remote:get_size()
+                    self_ref.remote:mark_dirty()
+                    self_ref.dirty = { { x = 0, y = 0, w = w, h = h } }
+                end
                 if self_ref.tm then self_ref.tm.finished = true end
             end,
             on_rect = function(x, y, w, h)
+                if self_ref._reading_full and w > 0 and h > 0 then self_ref._reading_pixels = true end
                 local tm = self_ref.tm
                 if tm then tm.rects, tm.px = tm.rects + 1, tm.px + w * h end
                 -- One tick of rectangles is handed to the app as a set of *disjoint* rectangles:
@@ -462,6 +553,10 @@ function Session:_do_connect(attempt)
                 -- can happen while the plane is only half written. Mark the rect stale *after*
                 -- the write, or that half-written part would stay in the canvas buffer forever.
                 if self_ref.remote then self_ref.remote:mark_dirty(x, y, w, h) end
+            end,
+            on_ext_desktop = function()
+                -- A server announcement alone is not a reason to retry.
+                self_ref:_push_desktop_size()
             end,
             on_desktop_resize = function(w, h)
                 logger.info("vncoxide: remote desktop resized to", w, h)
@@ -492,7 +587,8 @@ function Session:_do_connect(attempt)
         self:_start_handshake()
     else
         self._phase = "dial"
-        self._deadline = Session._now() + Session.CONNECT_TIMEOUT
+        local first = p.name == "Kobo Articles" and not self._reading_retried
+        self._deadline = Session._now() + (first and 6 or Session.CONNECT_TIMEOUT)
     end
     UIManager:scheduleIn(Session.CONNECT_TICK, self._connect_task)
 end
@@ -516,13 +612,14 @@ function Session:_connect_tick()
         local _, writable = socket.select(nil, { self.sock }, 0)
         if writable and writable[1] then
             -- the outcome: a second connect reports success (or "already connected") or the error
-            local ok, err = self.sock:connect(p.host, p.port)
+            local ok, err = self.sock:connect(self._dial_host or p.host, p.port)
             if not (ok or err == "already connected") then
                 self:_fail(string.format("could not connect to %s:%d (%s)", p.host, p.port, tostring(err)))
                 return
             end
             self:_start_handshake()
         elseif Session._now() >= self._deadline then
+            if self:_reading_recover() then return end
             self:_fail(string.format("could not connect to %s:%d (timeout)", p.host, p.port))
             return
         else
@@ -803,6 +900,9 @@ function Session:attach(app)
     self.app = app
     if self.attached then return end
     self.attached = true
+    if self.profile and self.profile.name == "Kobo Articles" and app and app._reading_repaint then
+        app:_reading_repaint()
+    end
     self.last_poll = nil -- the time spent detached is not a blocked poll
     local link = self.workers
     if link then
@@ -1000,6 +1100,8 @@ end
 
 --- Closes the socket and frees the protocol (or stops the workers), keeping the plane for display.
 function Session:_teardown_connection()
+    self:_stop_lookup()
+    self._dial_host=nil
     if self.workers then self.workers:stop() end
     UIManager:unschedule(self._poll_task)
     UIManager:unschedule(self._connect_task)
@@ -1108,6 +1210,9 @@ function Session:request_full_update()
     if not self:_live() or not self.remote then return end
     local w, h = self.remote:get_size()
     self.forced = nil -- covered
+    if self.profile and self.profile.name == "Kobo Articles" then
+        self._reading_full = true
+    end
     self.proto:request_update(0, 0, 0, w, h)
 end
 
@@ -1222,6 +1327,35 @@ end
 --- @treturn boolean true while the incremental update request is to be held
 function Session:_holding()
     return self.hold_incremental or self:_input_recent()
+end
+
+--- Asks the server to make the remote desktop `w`x`h` (follow the reader's screen). Remembered,
+--- and sent as soon as the server has announced ExtendedDesktopSize.
+function Session:request_desktop_size(w, h)
+    w, h = math.floor(tonumber(w) or 0), math.floor(tonumber(h) or 0)
+    if w < 64 or h < 64 then return end
+    if not self.wanted_size or self.wanted_size.w ~= w or self.wanted_size.h ~= h then
+        self._sent_size = nil
+    end
+    self.wanted_size = { w = w, h = h }
+    if self.workers then
+        self.workers.decode:send(string.format("D %d %d", w, h))
+        return
+    end
+    self:_push_desktop_size()
+end
+
+function Session:_push_desktop_size()
+    local want = self.wanted_size
+    if not (want and self.proto and self.proto.ext_desktop) then return end
+    if not self:_live() then return end
+    if self.proto.width == want.w and self.proto.height == want.h then return end
+    if self._sent_size and self._sent_size.w == want.w and self._sent_size.h == want.h then return end
+    if self.proto:request_desktop_size(want.w, want.h) then
+        self._sent_size = { w = want.w, h = want.h }
+        logger.info("vncoxide: asked the server for a", want.w, "x", want.h, "desktop")
+        self:_flush_now()
+    end
 end
 
 --- @tparam number x remote x

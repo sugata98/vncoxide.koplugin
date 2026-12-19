@@ -116,6 +116,9 @@ local function apply_commands(ctx, session, lines, reading)
         elseif l == "F" then
             session:request_full_update()
             session:_flush_now()
+        elseif op == "D" then
+            local w, h = l:match("^D (%d+) (%d+)$")
+            if w then session:request_desktop_size(tonumber(w), tonumber(h)) end
         elseif op == "N" then
             session:note_input(l:match("^N (.+)$"))
         elseif op == "T" then

@@ -1,5 +1,9 @@
 # VNCoxide
 
+> **Kobo Articles fork for the Kobo Libra Colour** · [Installation, refresh controls and optional Mac setup](KOBO.md)
+>
+> This fork adds rotation-aware VNC sizing, wake and first-frame recovery, paired Mac discovery and scroll-triggered E Ink cleanup. Install from this fork’s main branch for these changes. The release links below point to the upstream project.
+
 **A full-screen VNC viewer for e-readers running [KOReader](https://koreader.rocks), tuned for e-ink.**
 Use your reader as a second screen, a remote terminal or a distraction-free display: drive the remote
 desktop by touch, on-screen keyboard or physical keyboard.

@@ -1,0 +1,25 @@
+services:
+  firefox:
+    image: jlesage/firefox@sha256:c1f2a060722946329871aa2811bd0a56a97de3d5ea149089dd5a823f0800ce65
+    shm_size: 1gb
+    ports:
+      - "127.0.0.1:5801:5800"
+      - "127.0.0.1:15901:5900"
+    volumes:
+      - profile:/config
+      - ./articles:/articles:ro
+    environment:
+      VNC_PASSWORD: "${VNC_PASSWORD:?Set VNC_PASSWORD before starting Firefox}"
+      DISPLAY_WIDTH: "1264"
+      DISPLAY_HEIGHT: "1680"
+      XVNC_SERVER_CUSTOM_PARAMS: "-FrameRate=${KOBO_FPS:-8} -AcceptSetDesktopSize=1 -AlwaysShared=1"
+      FF_OPEN_URL: ""
+      FF_PREF_HOME: 'browser.startup.homepage="file:///articles/"'
+      FF_PREF_SCROLL: 'general.smoothScroll=false'
+      FF_PREF_MOTION: 'ui.prefersReducedMotion=0'
+      FF_PREF_SCALE: 'layout.css.devPixelsPerPx="2.0"'
+      FF_PREF_ANIM: 'image.animation_mode="normal"'
+      FF_PREF_REFRESH: 'layout.frame_rate=30'
+      FF_PREF_TAB: 'browser.tabs.warnOnClose=false'
+volumes:
+  profile:

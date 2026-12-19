@@ -49,6 +49,8 @@ Settings.DEFAULTS = {
     keyboard_shown = false,          -- the on-screen keyboard's last state: the viewer opens with it shown or not
     keep_screen_on = true,           -- hold off the device's auto-suspend, standby and light dimming while the viewer is shown
     zoom_mode = "fit",               -- "fit", "fit_with_keyboard", or a numeric scale factor
+    ink_cycle = true,
+    scroll_refresh = "balanced",
     page_buttons = "keys",           -- device page buttons send "keys" (Page Up/Down) or the "wheel"
     scaling = "smooth",              -- viewer scaling: "smooth" (blended) or "sharp" (nearest neighbour)
     pointer_speed = "normal",        -- mouse-mode cursor speed: a key of @{Settings.POINTER_SPEEDS}
@@ -164,6 +166,10 @@ local SETTING_CHECKS = {
     portrait_orientation = function(value)
         if value == 0 or value == 1 or value == 2 or value == 3 then return value end
         return Settings.DEFAULTS.portrait_orientation
+    end,
+    scroll_refresh = function(value)
+        if value == "frequent" or value == "light" or value == "manual" then return value end
+        return Settings.DEFAULTS.scroll_refresh
     end,
     page_buttons = function(value)
         if value == "keys" or value == "wheel" then return value end

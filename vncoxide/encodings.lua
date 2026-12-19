@@ -45,6 +45,7 @@ Encodings.TIGHT         = 7
 Encodings.TRLE          = 15
 Encodings.ZRLE          = 16
 Encodings.DESKTOP_SIZE  = -223
+Encodings.EXT_DESKTOP_SIZE = -308 -- ExtendedDesktopSize: lets the client ask the server to resize
 -- Tight pseudo-encodings: the server reads quality/level from the offset. They never
 -- arrive as rects, so they stay out of SUPPORTED.
 Encodings.JPEG_QUALITY_0   = -32
@@ -64,10 +65,10 @@ Encodings.SUPPORTED = {
 --- Preferred encoding list, most compact first (Tight is opt-in).
 Encodings.ORDER_DEFAULT = { Encodings.ZRLE, Encodings.TRLE, Encodings.HEXTILE,
                             Encodings.COPYRECT, Encodings.RRE, Encodings.RAW,
-                            Encodings.DESKTOP_SIZE }
+                            Encodings.DESKTOP_SIZE, Encodings.EXT_DESKTOP_SIZE }
 Encodings.ORDER_TIGHT = { Encodings.TIGHT, Encodings.ZRLE, Encodings.TRLE,
                           Encodings.HEXTILE, Encodings.COPYRECT, Encodings.RRE,
-                          Encodings.RAW, Encodings.DESKTOP_SIZE }
+                          Encodings.RAW, Encodings.DESKTOP_SIZE, Encodings.EXT_DESKTOP_SIZE }
 
 --- @tparam boolean enable_tight
 --- @tparam[opt] table opts {jpeg_quality = false|0..9, compress_level = false|0..9};

@@ -295,6 +295,32 @@ function Protocol:_rect(r)
     local w, h = r:u16(), r:u16()
     local enc = r:s32()
 
+    if enc == Encodings.EXT_DESKTOP_SIZE then
+        -- x = reason (0 server, 1 this client, 2 another client), y = status (0 = ok)
+        local n = r:u8(); r:bytes(3)
+        local screens = {}
+        for i = 1, n do
+            local id = r:u32()
+            local sx, sy, sw, sh = r:u16(), r:u16(), r:u16(), r:u16()
+            local flags = r:u32()
+            screens[i] = { id = id, x = sx, y = sy, w = sw, h = sh, flags = flags }
+        end
+        self.ext_desktop, self.screens = true, screens
+        if y ~= 0 then
+            -- The reply has been consumed. Keep the real geometry and do not
+            -- feed a refusal back into the size-request callback.
+            logger.info("vncoxide: desktop size request refused, status", y)
+            return
+        end
+        if w > 0 and h > 0 and (w ~= self.width or h ~= self.height) then
+            check_framebuffer(w, h)
+            self.width, self.height = w, h
+            self:_fire("on_desktop_resize", w, h)
+        end
+        self:_fire("on_ext_desktop")
+        return
+    end
+
     if enc == Encodings.DESKTOP_SIZE then
         check_framebuffer(w, h)
         self.width, self.height = w, h
@@ -360,6 +386,22 @@ function Protocol:send_pointer(x, y, mask)
     wr:u8(tonumber(mask) or 0)
     wr:u16(x); wr:u16(y)
     self.io.write(wr:tostring())
+end
+
+--- Sends a SetDesktopSize (type 251) asking the server for a `w`x`h` desktop. Returns false
+--- when the server has not announced ExtendedDesktopSize support.
+function Protocol:request_desktop_size(w, h)
+    if not self.ext_desktop then return false end
+    local s = self.screens and self.screens[1] or {}
+    local wr = Util.writer()
+    wr:u8(251); wr:u8(0)
+    wr:u16(w); wr:u16(h)
+    wr:u8(1); wr:u8(0)
+    wr:u32(s.id or 0)
+    wr:u16(0); wr:u16(0); wr:u16(w); wr:u16(h)
+    wr:u32(s.flags or 0)
+    self.io.write(wr:tostring())
+    return true
 end
 
 --- Sends a KeyEvent (type 4).
